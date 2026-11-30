@@ -15,7 +15,7 @@ from pathlib import Path
 from . import __version__, jobs, procs, tunnel as tunnelmod, updater as updmod, winutil, ytdlp
 from .config import Config
 from .paths import appdata_dir, is_frozen, package_dir
-from .web import AppState, create_app
+from .web import AppState, create_app, make_server
 
 log = logging.getLogger("kickindirici")
 
@@ -167,9 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     state = AppState(cfg, manager, tun, port, on_quit=shutdown, prober=prober, updater=upd)
     app = create_app(state)
 
-    from waitress import create_server
-    server = create_server(app, host="0.0.0.0", port=port, threads=16,
-                           channel_timeout=300, ident="KickIndirici")
+    server = make_server(app, "0.0.0.0", port, threads=16, channel_timeout=300,
+                         ident="KickIndirici")
     server_ref.append(server)
     threading.Thread(target=server.run, name="waitress", daemon=True).start()
     winutil.write_instance(port)

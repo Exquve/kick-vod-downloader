@@ -5,6 +5,7 @@ import hmac
 import io
 import logging
 import os
+import socket
 import threading
 import time
 from urllib.parse import quote
@@ -19,6 +20,26 @@ from .config import CHUNK_CHOICES
 log = logging.getLogger(__name__)
 
 PROXY_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "Forwarded")
+
+# Bağlantı başına gönderme arabelleği. waitress her turda en fazla SO_SNDBUF kadar veri
+# gönderir; Windows'ta varsayılan 64 KB olduğundan Wi-Fi gecikmesiyle (birkaç ms) tek bir
+# indirme ~100 Mbps'de takılıyordu (64 KB / gecikme). 4 MB ile tek bağlantı ağın tamamını
+# kullanabilir.
+SEND_BUFFER = 4 * 1024 * 1024
+SOCKET_OPTIONS = [
+    (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+    (socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER),
+]
+
+
+def make_server(app, host: str, port: int, **kw):
+    """waitress sunucusu; kabul edilen her bağlantıya SOCKET_OPTIONS uygulanır."""
+    from waitress import create_server
+    server = create_server(app, host=host, port=port, **kw)
+    # socket_options waitress'te parametre olarak verilemiyor; ayar nesnesinde duruyor ve
+    # her yeni bağlantıda (kanal oluşturulmadan önce) okunuyor.
+    server.adj.socket_options = list(SOCKET_OPTIONS)
+    return server
 
 
 class AppState:
