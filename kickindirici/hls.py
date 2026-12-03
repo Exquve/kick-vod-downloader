@@ -156,6 +156,28 @@ def fetch(url: str, headers: dict | None = None, timeout: float = 30, retries: i
     raise last or RuntimeError("indirilemedi")
 
 
+def looks_like_ts(data: bytes) -> bool:
+    """MPEG-TS: 188 baytlık paketler, her biri 0x47 ile başlar."""
+    if not data or len(data) % 188:
+        return False
+    return all(data[i] == 0x47 for i in range(0, min(len(data), 188 * 50), 188))
+
+
+def fetch_segment(url: str, headers: dict | None = None, timeout: float = 30, retries: int = 6,
+                  cancel: threading.Event | None = None, meter: Meter | None = None,
+                  checks: int = 3) -> bytes:
+    """Segmenti indirir; yarım/bozuk gelmiş görünürse birkaç kez yeniden dener.
+    Kaynağın kendisi böyleyse en son geleni kabul eder (mp4'e çevirme bunu tolere eder)."""
+    data = b""
+    for attempt in range(checks):
+        data = fetch(url, headers, timeout, retries, cancel, meter)
+        if looks_like_ts(data):
+            return data
+        log.warning("Segment bozuk görünüyor (%d bayt), yeniden indiriliyor: %s", len(data), url)
+        time.sleep(0.5 * (attempt + 1))
+    return data
+
+
 def load_playlist(url: str, headers: dict | None = None) -> Playlist:
     text = fetch(url, headers).decode("utf-8", "replace")
     if is_master(text):
@@ -254,7 +276,8 @@ def download_part(pl: Playlist, idxs: list[int], out_path: str, ffmpeg: str,
             def submit_next() -> None:
                 i = next(it, None)
                 if i is not None:
-                    queue.append(ex.submit(fetch, pl.segments[i].uri, headers, 30, 6, cancel, meter))
+                    fn = fetch_segment if not pl.init_uri else fetch
+                    queue.append(ex.submit(fn, pl.segments[i].uri, headers, 30, 6, cancel, meter))
 
             for _ in range(workers * 2):
                 submit_next()
@@ -283,34 +306,60 @@ def download_part(pl: Playlist, idxs: list[int], out_path: str, ffmpeg: str,
             ex.shutdown(wait=False, cancel_futures=True)
             f.close()
 
-    # Ham veriyi mp4'e çevir (yeniden kodlama yok)
+    # Ham veriyi mp4'e çevir
     if on_finalize:
         on_finalize()
-    if cancel.is_set():
-        raise InterruptedError("iptal")
-    in_fmt = ["-f", "mpegts"] if not pl.init_uri else []
-    args = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", *in_fmt, "-i", raw,
-            "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp]
-    p = procs.popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    if on_process:
-        on_process(p)
-    try:
-        _, err = p.communicate()
-    finally:
-        procs.forget(p)
-        if on_process:
-            on_process(None)
-    if cancel.is_set() or p.returncode != 0:
-        try:
-            os.remove(long_path(tmp))
-        except OSError:
-            pass
-        if cancel.is_set():
-            raise InterruptedError("iptal")
-        raise RuntimeError("ffmpeg hatası: " + (err or b"").decode("utf-8", "replace")[-400:])
+    remux(raw, tmp, ffmpeg, ts_input=not pl.init_uri, cancel=cancel, on_process=on_process)
     os.replace(long_path(tmp), long_path(out_path))
     for leftover in (raw, state_path):
         try:
             os.remove(long_path(leftover))
         except OSError:
             pass
+
+
+# Önce tamamen kopyalama (hızlı, kayıpsız). Kaynakta bozuk ses paketi varsa ffmpeg mp4'e
+# yazarken "Invalid data found when processing input" ile durur; o zaman görüntü yine
+# kopyalanır, yalnızca ses yeniden kodlanır (bozuk ses kareleri atlanır, süre korunur).
+REMUX_STRATEGIES = (
+    ("kopyala", ["-c", "copy"]),
+    ("ses yeniden kodlanarak", ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]),
+)
+
+
+def remux(raw: str, tmp: str, ffmpeg: str, ts_input: bool = True,
+          cancel: threading.Event | None = None,
+          on_process: Callable[[subprocess.Popen | None], None] | None = None) -> str:
+    """Ham veriyi tmp'ye mp4 olarak yazar; başarılı stratejinin adını döner."""
+    cancel = cancel or threading.Event()
+    in_fmt = ["-f", "mpegts"] if ts_input else []
+    errors = []
+    for name, codec in REMUX_STRATEGIES:
+        if cancel.is_set():
+            raise InterruptedError("iptal")
+        args = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
+                "-fflags", "+discardcorrupt", *in_fmt, "-i", raw,
+                "-map", "0:v?", "-map", "0:a?", *codec, "-movflags", "+faststart", "-f", "mp4", tmp]
+        p = procs.popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if on_process:
+            on_process(p)
+        try:
+            _, err = p.communicate()
+        finally:
+            procs.forget(p)
+            if on_process:
+                on_process(None)
+        text = (err or b"").decode("utf-8", "replace")
+        if p.returncode == 0 and not cancel.is_set():
+            if name != REMUX_STRATEGIES[0][0]:
+                log.warning("mp4'e çevirme '%s' ile başarılı oldu (kaynakta bozuk veri vardı)", name)
+            return name
+        try:
+            os.remove(long_path(tmp))
+        except OSError:
+            pass
+        if cancel.is_set():
+            raise InterruptedError("iptal")
+        log.warning("mp4'e çevirme (%s) başarısız, kod %s:\n%s", name, p.returncode, text[-3000:])
+        errors.append(text.strip().splitlines()[-1] if text.strip() else f"kod {p.returncode}")
+    raise RuntimeError("Video mp4'e çevrilemedi: " + " | ".join(errors)[-400:])

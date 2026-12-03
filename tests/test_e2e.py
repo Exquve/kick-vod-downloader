@@ -166,3 +166,25 @@ def test_deleted_part_is_not_downloaded_again(manager, hls_dir, http_root):
     # program yeniden açılınca da silindi olarak kalmalı
     m2 = jobs.JobManager(manager.store, manager.download_dir, lambda ctx: None)
     assert m2.get(j.id).parts[0]["status"] == "deleted"
+
+
+def test_failed_conversion_resumes_without_redownload(manager, hls_dir, http_root, monkeypatch):
+    """v1.4.1'deki durum: parça tamamen indi ama mp4'e çevirme hata verdi. Güncellemeden
+    sonra 'Kaldığı yerden devam' hiçbir segmenti yeniden indirmeden tamamlamalı."""
+    from kickindirici import hls
+    root, base, hits = http_root
+    shutil.copytree(hls_dir, root, dirs_exist_ok=True)
+    good = hls.REMUX_STRATEGIES
+    monkeypatch.setattr(hls, "REMUX_STRATEGIES", (("eski davranış", ["-c", "copy", "-bsf:v", "yok"]),))
+    j = manager.add(f"{base}/v/index.m3u8", 0)
+    job = run_job(manager, j.id)
+    assert job.status == jobs.ERROR and "çevrilemedi" in job.error
+    assert job.parts[0]["percent"] == 100.0
+    monkeypatch.setattr(hls, "REMUX_STRATEGIES", good)
+    hits.clear()
+    assert manager.retry(j.id)
+    job = run_job(manager, j.id)
+    assert job.status == jobs.DONE, job.error
+    assert not [h for h in hits if h.endswith(".ts")], "inmiş segmentler tekrar indirilmemeli"
+    assert splitter.probe_duration(Path(job.dir) / job.parts[0]["name"]) == pytest.approx(200, abs=1)
+    assert sorted(p.name for p in Path(job.dir).iterdir()) == [job.parts[0]["name"]]
